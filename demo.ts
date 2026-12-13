@@ -6,13 +6,30 @@ import { action, type Ports } from "./policy";
 const q = new Queue(new Database(":memory:"), c);
 const ports: Ports = {
   async read() {
-    return message;
+    return {
+      ...message,
+      subject: "Fwd: Launch poster",
+      to: message.cc,
+      cc: [c.inbox],
+      text: message.extractedText + "\nForwarded brief: launch is Friday.",
+    };
   },
   async draft(m) {
-    return { title: "Proof launch poster", description: m.extractedText };
+    return {
+      choice: {
+        kind: "create",
+        title: "Proof launch poster",
+        description: m.extractedText,
+      },
+    };
   },
   async execute(a, op) {
-    console.log("Simulated", a.kind, op.slice(0, 10));
+    console.log(
+      "Simulated",
+      a.kind,
+      op.slice(0, 10),
+      "text" in a ? a.text : a.kind === "linear" ? a.title : a.body,
+    );
     return a.kind === "linear" ? "DES-42" : "<" + op + "@agents.example.com>";
   },
 };

@@ -9,31 +9,65 @@ mock.module("ai", () => ({
   Output: { object: () => ({}) },
   generateText: async ({ prompt }: { prompt: string }) => {
     if (!prompt.includes("verified proof")) throw Error("Attachment missing");
-    const output = prompt.includes("Comment request")
-      ? { choice: { kind: "comment", body: "Proof ready", ticket: "DES-42" } }
-      : prompt.includes("Forward brief")
-        ? {
-            choice: {
-              kind: "forward",
-              to: ["vendor@outside.example"],
-              cc: [],
-              bcc: [],
-              subject: "Proof",
-              text: "Please check",
-            },
-          }
-        : prompt.includes("New email")
+    const parsed = z
+      .object({
+        subject: z.string(),
+        catalog: z.array(z.object({ name: z.string() })),
+        quotedMaterial: z.string().optional(),
+      })
+      .parse(JSON.parse(prompt));
+    if (!parsed.catalog.some((p) => p.name === "linear"))
+      throw Error("Service not discovered");
+    if (
+      Bun.env.SCENARIO === "linear" &&
+      !parsed.quotedMaterial?.includes("Forwarded proof")
+    )
+      throw Error("Missing forwarded material");
+    const output =
+      parsed.subject === "Project overview"
+        ? { choice: { kind: "lookup", service: "linear", query: "projects" } }
+        : parsed.subject === "Fwd: Launch poster"
           ? {
               choice: {
-                kind: "send",
-                to: [c.operator],
-                cc: [],
-                bcc: ["vendor@outside.example"],
-                subject: "Review",
-                text: "Please check",
+                kind: "create",
+                title: "Proof launch poster",
+                description: "Verify Friday",
               },
             }
-          : { title: "Proof launch poster", description: "Verify Friday" };
+          : prompt.includes("Comment request")
+            ? {
+                choice: {
+                  kind: "comment",
+                  body: "Proof ready",
+                  ticket: "DES-42",
+                },
+              }
+            : prompt.includes("Forward brief")
+              ? {
+                  choice: {
+                    kind: "forward",
+                    to: ["vendor@outside.example"],
+                    cc: [],
+                    bcc: [],
+                    subject: "Proof",
+                    text: "Please check",
+                  },
+                }
+              : prompt.includes("New email")
+                ? {
+                    choice: {
+                      kind: "send",
+                      to: [c.operator],
+                      cc: [],
+                      bcc: ["vendor@outside.example"],
+                      subject: "Review",
+                      text: "Please check",
+                    },
+                  }
+                : {
+                    title: "Proof launch poster",
+                    description: "Verify Friday",
+                  };
     return { output };
   },
 }));
@@ -66,6 +100,27 @@ const transport: typeof fetch = Object.assign(
         .object({ query: z.string(), variables: z.unknown() })
         .parse(JSON.parse(body));
       const issueId = "465b14c0-130d-44e5-b72d-00bbe9122b50";
+      if (graph.query.includes("query team("))
+        return Response.json({
+          data: {
+            team: {
+              id: c.linearTeam,
+              pinnedResources: [],
+              resourceSections: [],
+            },
+          },
+        });
+      if (graph.query.includes("query team_projects("))
+        return Response.json({
+          data: {
+            team: {
+              projects: {
+                nodes: [{ name: "Launch" }],
+                pageInfo: { hasNextPage: false, hasPreviousPage: false },
+              },
+            },
+          },
+        });
       if (graph.query.includes("mutation createComment")) {
         const { input } = z
           .object({
@@ -118,7 +173,9 @@ const transport: typeof fetch = Object.assign(
     if (url.hostname !== "api.agentmail.to") throw Error("Unexpected service");
     if (path.endsWith("/threads"))
       return Response.json({
-        threads: [{ subject: "Daily proof", preview: "Ready" }],
+        threads: [
+          { thread_id: "unrelated", subject: "Daily proof", preview: "Ready" },
+        ],
       });
     if (path.endsWith("/attachments/doc"))
       return Response.json({ text_url: "https://fixture.example/proof" });
@@ -129,21 +186,29 @@ const transport: typeof fetch = Object.assign(
         thread_id: message.threadId,
         message_id: id,
         from: message.from,
-        to: message.to,
-        cc: message.cc,
+        to: id === "linear" ? message.cc : message.to,
+        cc: id === "manual" ? [] : id === "linear" ? message.to : message.cc,
         reply_to: message.replyTo,
         headers: {},
         labels: ["inbox"],
         subject:
-          id === "comment"
-            ? "Comment request"
-            : id === "forward"
-              ? "Forward brief"
-              : id === "new"
-                ? "New email"
-                : message.subject,
-        extracted_text: message.extractedText,
-        attachments: [{ attachment_id: "doc" }],
+          id === "lookup"
+            ? "Project overview"
+            : id === "linear"
+              ? "Fwd: Launch poster"
+              : id === "comment"
+                ? "Comment request"
+                : id === "forward"
+                  ? "Forward brief"
+                  : id === "new"
+                    ? "New email"
+                    : message.subject,
+        extracted_text:
+          id === "manual"
+            ? "Send me my morning digest."
+            : message.extractedText,
+        text: message.extractedText + "\nForwarded proof: Friday",
+        attachments: id === "manual" ? [] : [{ attachment_id: "doc" }],
         authentication_results: {
           dkim: "pass",
           dmarc: "pass",

@@ -15,10 +15,19 @@ export const config = z
     inbox: address,
     team: z.array(address).min(1),
     operator: address,
+    internal: z.array(address).default([]),
     linearTeam: z.uuid(),
     budget: z.int().positive(),
   })
-  .refine((c) => !c.team.includes(c.inbox));
+  .refine(
+    (c) =>
+      !c.team.includes(c.inbox) &&
+      !c.internal.includes(c.inbox) &&
+      c.internal.every((r) =>
+        c.team.some((a) => a.split("@")[1] === r.split("@")[1]),
+      ),
+    "Internal recipients must use a team domain and cannot be the employee",
+  );
 export type Config = z.infer<typeof config>;
 
 export const source = z
@@ -30,7 +39,7 @@ export const source = z
     to: z.array(mailbox),
     cc: z.array(mailbox).default([]),
     replyTo: z.array(mailbox).default([]),
-    subject: z.string(),
+    subject: z.string().default("(no subject)"),
     html: z.string().optional(),
     text: z.string().optional(),
     extractedText: z.string().optional(),
@@ -46,7 +55,14 @@ export const source = z
       arcSealer: z.never().optional(),
     }),
     attachments: z
-      .array(z.object({ attachmentId: z.string().min(1) }))
+      .array(
+        z.object({
+          attachmentId: z.string().min(1),
+          filename: z.string().optional(),
+          size: z.number().optional(),
+          contentType: z.string().optional(),
+        }),
+      )
       .max(2)
       .default([]),
   })
@@ -85,6 +101,7 @@ export function authorize(m: Source, c: Config) {
     (auth.spfDomain === domain || auth.spfDomain.endsWith("." + domain));
   return (
     c.inbox === m.inboxId &&
+    (m.to.includes(c.inbox) || m.cc.includes(c.inbox)) &&
     c.team.includes(m.from) &&
     auth.dmarcDomain === domain &&
     (auth.dkimDomain === undefined ? alignedSpf : auth.dkimDomain === domain) &&
@@ -131,7 +148,12 @@ export const decision = z.object({
     comment,
     z.object({ kind: z.literal("reply"), text: z.string().min(1) }),
     mail.extend({ kind: z.enum(["send", "forward"]) }),
-    z.object({ kind: z.enum(["list", "projects", "human"]) }),
+    z.object({ kind: z.literal("human") }),
+    z.object({
+      kind: z.literal("lookup"),
+      service: z.string().min(1),
+      query: z.string().min(1).max(1000),
+    }),
   ]),
 });
 export const action = z.discriminatedUnion("kind", [
@@ -143,8 +165,8 @@ export type Action = z.infer<typeof action>;
 export type Ports = {
   read: (id: string) => Promise<unknown>;
   draft: (m: Source, history: string[]) => Promise<unknown>;
-  recent?: () => Promise<string[]>;
-  lookup?: (mode: "list" | "projects") => Promise<string>;
+  recent?: (excludeThread?: string) => Promise<string[]>;
+  lookup?: (service: string, query: string) => Promise<string>;
   execute: (
     a: Action,
     operation: string,

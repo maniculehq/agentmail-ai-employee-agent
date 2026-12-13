@@ -8,5 +8,5 @@
     "skipLibCheck": true,
     "types": ["bun"]
   },
-  "include": ["*.ts", "fixtures/*.ts"]
+  "include": ["*.ts", "fixtures/*.ts", "services/*.ts"]
 }

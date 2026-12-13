@@ -21,7 +21,17 @@ const entry = z.object({
   key: z.string().nullable(),
   body: z.string(),
 });
-for (const id of ["linear", "forward", "new", "crash", "comment", "digest"]) {
+for (const id of [
+  "linear",
+  "forward",
+  "new",
+  "crash",
+  "comment",
+  "digest",
+  "manual",
+  "lookup",
+]) {
+  const digest = id === "digest" || id === "manual";
   test(
     "HTTP and operator CLI • " + id,
     async () => {
@@ -68,7 +78,7 @@ for (const id of ["linear", "forward", "new", "crash", "comment", "digest"]) {
           db.close();
           const result = rows
             .map((line) => row.parse(line))
-            .find((j) => j.parent === (id === "digest" ? null : id));
+            .find((j) => j.parent === (digest ? null : id));
           if (result?.state === state) return result;
           if (result?.state === "human") throw Error(JSON.stringify(result));
           await Bun.sleep(100);
@@ -108,7 +118,7 @@ for (const id of ["linear", "forward", "new", "crash", "comment", "digest"]) {
       };
       try {
         await deliver();
-        let j = await waitFor(id === "digest" ? "done" : "review");
+        let j = await waitFor(digest ? "done" : "review");
         expect(cli("list")).toContain(j.job);
         if (id === "linear" || id === "crash" || id === "comment") {
           expect(j.payload).toContain(
@@ -119,15 +129,18 @@ for (const id of ["linear", "forward", "new", "crash", "comment", "digest"]) {
           expect(j.ticket).toBe("DES-42");
         }
         expect(j.payload).toContain(
-          id === "digest"
+          digest
             ? "Daily proof"
-            : id === "linear" || id === "crash" || id === "comment"
+            : id === "lookup" ||
+                id === "linear" ||
+                id === "crash" ||
+                id === "comment"
               ? "printer@vendor.example"
               : "vendor@outside.example",
         );
         if (id === "crash")
           await Bun.write(join(cwd, "crash"), "simulate provider acceptance");
-        if (id !== "digest") cli("approve", j.job, j.operation ?? "");
+        if (!digest) cli("approve", j.job, j.operation ?? "");
         if (id === "crash") {
           expect(await worker.exited).toBe(77);
           worker = start();
@@ -135,6 +148,13 @@ for (const id of ["linear", "forward", "new", "crash", "comment", "digest"]) {
           const stuck = await waitFor("uncertain");
           expect(stuck.operation).toBe(j.operation);
           cli("confirm", stuck.job, stuck.operation ?? "", "<verified>");
+        }
+        const separate = id === "new" || id === "forward";
+        if (separate) {
+          const confirmation = await waitFor("review");
+          if (!confirmation.operation || confirmation.operation === j.operation)
+            throw Error("Missing distinct review");
+          cli("approve", confirmation.job, confirmation.operation);
         }
         await waitFor("done");
         const calls = (await Bun.file(join(cwd, "wire.log")).text())
@@ -144,12 +164,17 @@ for (const id of ["linear", "forward", "new", "crash", "comment", "digest"]) {
         const sent = calls.filter(
           (call) => call.method === "POST" && call.path.includes("/messages/"),
         );
-        expect(sent).toHaveLength(1);
+        expect(sent).toHaveLength(separate ? 2 : 1);
+        expect(sent.at(-1)?.path.endsWith("/reply")).toBe(!digest);
+        expect(JSON.parse(sent.at(-1)?.body ?? "null")).toMatchObject({
+          to: c.team,
+          cc: digest ? [] : message.cc,
+        });
         expect(
           sent[0].path.endsWith(
             id === "forward"
               ? "/forward"
-              : id === "new" || id === "digest"
+              : id === "new" || digest
                 ? "/send"
                 : "/reply",
           ),
@@ -188,13 +213,15 @@ for (const id of ["linear", "forward", "new", "crash", "comment", "digest"]) {
         );
         expect(outgoing.reply_all).toBe(reply ? false : undefined);
         expect(outgoing.text).toContain(
-          id === "digest"
-            ? "Daily proof"
-            : id === "comment"
-              ? "Commented on DES-42."
-              : reply
-                ? "Created Linear issue DES-42."
-                : "Please check",
+          id === "lookup"
+            ? "Launch"
+            : digest
+              ? "Daily proof"
+              : id === "comment"
+                ? "Commented on DES-42."
+                : reply
+                  ? "Created Linear issue DES-42."
+                  : "Please check",
         );
       } finally {
         worker.kill();

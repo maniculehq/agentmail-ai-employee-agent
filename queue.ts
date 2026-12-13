@@ -60,6 +60,8 @@ export class Queue {
  state TEXT NOT NULL,context TEXT,payload TEXT,approval TEXT,operation TEXT UNIQUE,
  attempts INTEGER DEFAULT 0,due INTEGER DEFAULT 0,receipt TEXT,linearOperation TEXT,ticket TEXT,reason TEXT,
  updated INTEGER DEFAULT(unixepoch()));
+ CREATE TABLE IF NOT EXISTS dispatches(job TEXT PRIMARY KEY, operation TEXT, payload TEXT, receipt TEXT);
+ CREATE TABLE IF NOT EXISTS briefs(job TEXT PRIMARY KEY, sender TEXT, subject TEXT, request TEXT, audience TEXT);
  CREATE TABLE IF NOT EXISTS stopped(thread TEXT PRIMARY KEY);
  CREATE TABLE IF NOT EXISTS suppressed(address TEXT PRIMARY KEY);
  CREATE TABLE IF NOT EXISTS replies(job TEXT PRIMARY KEY,thread TEXT);
@@ -136,7 +138,7 @@ export class Queue {
       .immediate();
   }
 
-  digest(day: string, slot = "morning", recent: string[] = []) {
+  digest(day: string, slot = "morning", recent: string[] = [], manual?: Job) {
     const date = z.iso.date().parse(day);
     const job = key(
       "digest",
@@ -145,26 +147,60 @@ export class Queue {
       date,
       id.parse(slot),
     );
-    const rows = this.db
-      .query(
-        `SELECT substr(job,1,12) AS request,state,ticket,reason FROM jobs WHERE parent IS NOT NULL AND
- (updated>=unixepoch(?,'-1 day') OR state!='done') ORDER BY updated DESC LIMIT 50`,
+    const rows = z
+      .array(
+        z.object({
+          subject: z.string().nullable(),
+          state: id,
+          ticket: id.nullable(),
+          reason: id.nullable(),
+        }),
       )
-      .all(date + " 09:00:00");
+      .parse(
+        this.db
+          .query(
+            `SELECT subject,state,ticket,reason FROM jobs LEFT JOIN briefs USING(job)
+         WHERE parent IS NOT NULL AND job!=? AND state!='digest'
+         AND (updated>=unixepoch(?,'-1 day') OR state!='done') ORDER BY updated DESC LIMIT 50`,
+          )
+          .all(manual?.job ?? "", date + " 09:00:00"),
+      );
     if (!rows.length && !recent.length) return;
+    const lines = rows.map((r) => {
+      const status =
+        r.state === "done"
+          ? "Completed"
+          : r.state === "review"
+            ? "Waiting for approval"
+            : r.state === "uncertain"
+              ? "Verify with provider"
+              : r.state === "human"
+                ? "Needs a person"
+                : "In progress";
+      return (
+        status +
+        " • " +
+        (r.subject ?? "Request").replace(/[\r\n]+/g, " ") +
+        (r.ticket ? " (" + r.ticket + ")" : "") +
+        (r.reason ? " — " + r.reason : "")
+      );
+    });
     const payload = mail.parse({
       kind: "send",
       to: [this.c.operator],
       cc: [],
       bcc: [],
       subject: "Sam • " + date,
-      text:
-        "Up to 50 recent completions and outstanding requests\n" +
-        [...rows.map((r) => JSON.stringify(r)), ...recent].join("\n"),
+      text: [...lines, ...recent].join("\n"),
     });
     this.db.run(
       "INSERT OR IGNORE INTO jobs(job,thread,state,payload,context) VALUES(?,?,'ready',?,?)",
-      [job, job, JSON.stringify(payload), key(this.c.operator)],
+      [
+        job,
+        manual?.thread ?? job,
+        JSON.stringify(payload),
+        key(this.c.operator),
+      ],
     );
   }
 
@@ -189,6 +225,20 @@ export class Queue {
         "UPDATE jobs SET ticket=?,linearKind=?,linearOperation=operation,state='queued',approval=NULL,operation=NULL,payload=NULL,attempts=0,due=0,updated=unixepoch() WHERE job=? AND operation=? AND state='uncertain'",
         [number, a.kind, j.job, j.operation],
       );
+    } else if (j.parent && (a.kind === "send" || a.kind === "forward")) {
+      this.db
+        .transaction(() => {
+          const stored = this.db.run(
+            "INSERT OR IGNORE INTO dispatches SELECT job,operation,payload,? FROM jobs WHERE job=? AND operation=? AND state='uncertain'",
+            [id.parse(receipt), j.job, j.operation],
+          );
+          if (stored.changes)
+            this.db.run(
+              "UPDATE jobs SET state='queued',approval=NULL,payload=NULL,operation=NULL,attempts=0,due=0,updated=unixepoch() WHERE job=?",
+              [j.job],
+            );
+        })
+        .immediate();
     } else {
       this.db.run(
         "UPDATE jobs SET receipt=?,state='done',updated=unixepoch() WHERE job=? AND operation=? AND state='uncertain'",
@@ -212,7 +262,7 @@ export class Queue {
     try {
       let a: Action;
       let context = j.context;
-      let freeform = false;
+      let redirected = false;
       if (j.parent) {
         const result = source.safeParse(await ports.read(j.parent));
         if (
@@ -225,10 +275,51 @@ export class Queue {
           return true;
         }
         const m = result.data;
-        freeform = !["Linear", "Linear all"].includes(m.subject);
+
         context = key(m, this.c.linearTeam);
         if (j.context && j.context !== context) {
           this.stop(j.thread, "source changed");
+          return true;
+        }
+        const prompt = m.extractedText.replace(/\s+/g, " ");
+        if (
+          /^(?:send me (?:my |the )?morning digest[.!]?|Use list_recent_threads to review the last 24 hours\. Email the operator a short digest with send_email: what you completed, what is in progress, and what is waiting on someone else\. Skip the digest if nothing happened\.)$/i.test(
+            prompt,
+          )
+        ) {
+          if (
+            m.from !== this.c.operator ||
+            m.to.length !== 1 ||
+            m.to[0] !== this.c.inbox ||
+            m.cc.length ||
+            m.attachments.length ||
+            m.replyTo.some((a) => a !== m.from)
+          ) {
+            this.stop(j.thread, "private operator request required");
+            return true;
+          }
+          const recent = (await ports.recent?.(j.thread)) ?? [];
+          const fresh = source.parse(await ports.read(j.parent));
+          if (key(fresh, this.c.linearTeam) !== context) {
+            this.stop(j.thread, "source changed");
+            return true;
+          }
+          this.db
+            .transaction(() => {
+              if (
+                this.db.run(
+                  "UPDATE jobs SET state='digest' WHERE job=? AND state='queued'",
+                  [j.job],
+                ).changes
+              )
+                this.digest(
+                  new Date().toISOString().slice(0, 10),
+                  j.job,
+                  recent,
+                  j,
+                );
+            })
+            .immediate();
           return true;
         }
         if (/^(human|stop|take over)$/i.test(m.subject.trim())) {
@@ -243,14 +334,49 @@ export class Queue {
           this.stop(j.thread, "reply limit");
           return true;
         }
-        const all = m.subject !== "Linear";
+        const all = [...m.to, ...m.cc].some((a) => a !== this.c.inbox);
         const recipients = resolve(m, this.c.inbox, all);
         if (!recipients.to.length) {
           this.stop(j.thread, "no recipient");
           return true;
         }
+        const audience = key(
+          [...recipients.to].sort(),
+          [...recipients.cc].sort(),
+          [...m.replyTo].sort(),
+        );
+        this.db.run("INSERT OR IGNORE INTO briefs VALUES(?,?,?,?,?)", [
+          j.job,
+          m.from,
+          m.subject,
+          m.extractedText,
+          audience,
+        ]);
+        redirected =
+          m.replyTo.some((a) => a !== m.from) ||
+          !!this.db
+            .query(
+              "SELECT 1 FROM jobs JOIN briefs USING(job) WHERE thread=? AND job!=? AND audience!=? LIMIT 1",
+            )
+            .get(j.thread, j.job, audience);
+        const dispatch = this.db
+          .query("SELECT payload FROM dispatches WHERE job=?")
+          .get(j.job);
         if (j.payload) a = action.parse(JSON.parse(j.payload));
-        else if (j.ticket)
+        else if (dispatch) {
+          const sent = mail.parse(
+            JSON.parse(z.object({ payload: id }).parse(dispatch).payload),
+          );
+          a = mail.parse({
+            kind: "all",
+            ...recipients,
+            subject: "Re: " + m.subject,
+            text:
+              sent.kind === "forward"
+                ? "I forwarded the message."
+                : "I sent the email.",
+          });
+        } else if (j.ticket)
           a = mail.parse({
             kind: all ? "all" : "reply",
             ...recipients,
@@ -265,19 +391,35 @@ export class Queue {
         else {
           const history = z
             .array(
-              z.object({ ticket: z.string().nullable(), payload: z.string() }),
+              z.object({
+                sender: address,
+                subject: z.string(),
+                request: id,
+                ticket: id.nullable(),
+                payload: id,
+              }),
             )
             .parse(
               this.db
                 .query(
-                  "SELECT ticket,payload FROM jobs WHERE thread=? AND state='done' ORDER BY rowid DESC LIMIT 3",
+                  "SELECT sender,subject,request,ticket,payload FROM jobs JOIN briefs USING(job) WHERE thread=? AND state='done' ORDER BY jobs.rowid DESC LIMIT 10",
                 )
                 .all(j.thread),
             )
-            .map((r) => JSON.stringify(r));
+            .reverse()
+            .map(({ payload, ...r }) => {
+              const outcome = mail.parse(JSON.parse(payload));
+              return JSON.stringify({
+                ...r,
+                request: r.request.slice(0, 2000),
+                answer: outcome.text.slice(0, 2000),
+              });
+            });
           const proposal = await ports.draft(m, history);
           const plan = ["Linear", "Linear all"].includes(m.subject)
-            ? { kind: "create", ...issue.parse(proposal) }
+            ? issue
+                .extend({ kind: z.literal("create").default("create") })
+                .parse(proposal)
             : decision.parse(proposal).choice;
           if (plan.kind === "human") {
             this.stop(j.thread, "human requested");
@@ -297,13 +439,24 @@ export class Queue {
             const text =
               plan.kind === "reply"
                 ? plan.text
-                : await ports.lookup?.(plan.kind);
+                : await ports.lookup?.(plan.service, plan.query);
             a = mail.parse({
               kind: "all",
               ...recipients,
               subject: "Re: " + m.subject,
               text,
             });
+          }
+        }
+        // A slow model or tool must never make a stale envelope sendable.
+        if (!j.payload && "to" in a) {
+          const fresh = source.safeParse(await ports.read(j.parent));
+          if (
+            !fresh.success ||
+            key(fresh.data, this.c.linearTeam) !== context
+          ) {
+            this.stop(j.thread, "source changed");
+            return true;
           }
         }
       } else {
@@ -321,10 +474,13 @@ export class Queue {
           ? []
           : [...a.to, ...a.cc, ...a.bcc];
       const needsReview =
-        freeform ||
+        redirected ||
+        a.kind === "forward" ||
         a.kind === "linear" ||
         a.kind === "comment" ||
-        recipients.some((r) => !this.c.team.includes(r));
+        recipients.some(
+          (r) => !this.c.team.includes(r) && !this.c.internal.includes(r),
+        );
       const claimed = this.db
         .transaction(() => {
           if (
@@ -356,12 +512,16 @@ export class Queue {
           }
           if (needsReview && j.approval !== operation) {
             this.db.run(
-              "UPDATE jobs SET state='review',context=?,operation=?,payload=?,approval=NULL WHERE job=?",
+              "UPDATE jobs SET state='review',reason=NULL,context=?,operation=?,payload=?,approval=NULL WHERE job=?",
               [context, operation, payload, j.job],
             );
             return false;
           }
-          if (j.parent && a.kind !== "linear" && a.kind !== "comment") {
+          if (
+            (j.parent || j.job !== j.thread) &&
+            a.kind !== "linear" &&
+            a.kind !== "comment"
+          ) {
             if (
               this.db
                 .query("SELECT 1 FROM replies WHERE thread=? LIMIT 1 OFFSET ?")
@@ -370,10 +530,13 @@ export class Queue {
               this.stop(j.thread, "reply limit");
               return false;
             }
-            this.db.run("INSERT INTO replies VALUES(?,?)", [j.job, j.thread]);
+            this.db.run("INSERT INTO replies VALUES(?,?)", [
+              operation,
+              j.thread,
+            ]);
           }
           this.db.run(
-            "UPDATE jobs SET state='uncertain',context=?,operation=?,payload=?,updated=unixepoch() WHERE job=?",
+            "UPDATE jobs SET state='uncertain',reason=NULL,context=?,operation=?,payload=?,updated=unixepoch() WHERE job=?",
             [context, operation, payload, j.job],
           );
           return true;

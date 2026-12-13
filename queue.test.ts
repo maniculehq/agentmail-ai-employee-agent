@@ -153,6 +153,7 @@ test("reply-all resolves every Reply-To, To and CC without self or duplicates", 
 
 test("single reply honors an external Reply-To and holds it", async () => {
   m.subject = "Linear";
+  m.cc = [];
   m.replyTo = ["billing@vendor.example"];
   await external();
   expect(JSON.parse(q.list()[0].payload ?? "null")).toMatchObject({
@@ -204,6 +205,7 @@ test("operator handoff cancels an approved action and persists", async () => {
 test("reply budget persists across different messages in one thread", async () => {
   q.c.budget = 1;
   m.subject = "Linear";
+  m.cc = [];
   await prepare();
   approve();
   await q.step(ports);
@@ -365,8 +367,10 @@ test("a teammate can request a reviewed comment with a separate reviewed reply",
 for (const kind of ["list", "projects"]) {
   test("review a Linear " + kind + " response before sharing it", async () => {
     m.subject = "Launch";
-    ports.draft = async () => ({ choice: { kind } });
-    ports.lookup = async (mode) => "Results for " + mode;
+    ports.draft = async () => ({
+      choice: { kind: "lookup", service: "linear", query: kind },
+    });
+    ports.lookup = async (_, mode) => "Results for " + mode;
     await prepare();
     expect(executed).toHaveLength(0);
     approve();
@@ -441,6 +445,7 @@ test("reviewed reading of a previous task survives restart on the same thread", 
   await q.step(ports);
   expect(previous).toHaveLength(1);
   expect(previous[0]).toContain("DES-42");
+  expect(previous[0]).toContain(message.extractedText);
   expect(q.list()[1].state).toBe("review");
 });
 
@@ -553,3 +558,188 @@ for (const [name, override] of Object.entries({
     expect(attempts).toBe(0);
   });
 }
+
+test("CC request replies to explicit internal participants without granting instruction access", async () => {
+  const design = "design@example.com";
+  q.c.internal.push(design);
+  m.subject = "Friday launch";
+  m.to = [design];
+  m.cc = [c.inbox, design];
+  ports.draft = async () => ({
+    choice: { kind: "reply", text: "Which version?" },
+  });
+  await q.receive(signed(), verifier);
+  await q.step(ports);
+  expect(executed).toMatchObject([
+    { kind: "all", to: [c.operator], cc: [design], bcc: [] },
+  ]);
+  m.from = design;
+  m.messageId = "not-a-requester";
+  await q.receive(
+    signed({
+      event_type: "message.received",
+      message: { ...envelope, message_id: m.messageId },
+    }),
+    verifier,
+  );
+  await q.step(ports);
+  expect(q.list()[1].state).toBe("human");
+  expect(executed).toHaveLength(1);
+});
+
+test("a changed internal audience on a follow-up needs review", async () => {
+  m.subject = "Fwd: launch";
+  m.cc = [];
+  ports.draft = async () => ({ choice: { kind: "reply", text: "Friday" } });
+  await q.receive(signed(), verifier);
+  await q.step(ports);
+  expect(q.list()[0].state).toBe("done");
+  restart();
+  m.messageId = "new-audience";
+  m.cc = ["lee@example.com"];
+  q.c.team.push(...m.cc);
+  await q.receive(
+    signed({
+      event_type: "message.received",
+      message: { ...envelope, message_id: m.messageId },
+    }),
+    verifier,
+  );
+  await q.step(ports);
+  expect(q.list()[1].state).toBe("review");
+  expect(executed).toHaveLength(1);
+});
+
+test("internal Reply-To redirects need review", async () => {
+  m.subject = "Fwd: launch";
+  m.cc = [];
+  m.replyTo = ["lee@example.com"];
+  q.c.team.push(...m.replyTo);
+  ports.draft = async () => ({ choice: { kind: "reply", text: "Friday" } });
+  await prepare();
+  expect(executed).toHaveLength(0);
+});
+
+test("a change during model inference stops even an internal automatic reply", async () => {
+  m.subject = "Friday";
+  m.cc = [];
+  ports.draft = async () => {
+    m.cc = ["vendor@outside.example"];
+    return { choice: { kind: "reply", text: "Friday" } };
+  };
+  await q.receive(signed(), verifier);
+  await q.step(ports);
+  expect(q.list()[0].reason).toBe("source changed");
+  expect(executed).toHaveLength(0);
+});
+
+test("a forward to an internal recipient still needs review", async () => {
+  m.subject = "Friday";
+  m.cc = [];
+  ports.draft = async () => ({
+    choice: {
+      kind: "forward",
+      to: [c.operator],
+      cc: [],
+      bcc: [],
+      subject: "proof",
+      text: "Review",
+    },
+  });
+  await prepare();
+  expect(executed).toHaveLength(0);
+});
+
+test("new internal email completes with a distinct confirmation on the original thread", async () => {
+  const design = "design@example.com";
+  q.c.internal.push(design);
+  m.subject = "Launch";
+  m.cc = [];
+  ports.draft = async () => ({
+    choice: {
+      kind: "send",
+      to: [design],
+      cc: [],
+      bcc: [],
+      subject: "Proof",
+      text: "Review",
+    },
+  });
+  await q.receive(signed(), verifier);
+  await q.step(ports);
+  restart();
+  await q.step(ports);
+  expect(executed).toMatchObject([
+    { kind: "send", to: [design] },
+    { kind: "all", to: [c.operator], text: "I sent the email." },
+  ]);
+});
+
+test("private operator request produces a single digest outside the schedule", async () => {
+  m.subject = "Test";
+  m.extractedText = "Send me my morning digest.";
+  m.cc = [];
+  ports.recent = async () => ["Launch proof"];
+  ports.draft = async () => {
+    throw Error("Should not plan");
+  };
+  await q.receive(signed(), verifier);
+  await q.step(ports);
+  restart();
+  await q.receive(signed(), verifier);
+  await q.step(ports);
+  expect(executed).toMatchObject([
+    { kind: "send", to: [c.operator], cc: [], bcc: [], text: "Launch proof" },
+  ]);
+  expect(q.list().map((j) => j.state)).toEqual(["digest", "done"]);
+});
+
+for (const risk of [
+  "CC",
+  "Reply-To",
+  "ordinary teammate",
+  "untrusted sender",
+]) {
+  test("digest access denied for " + risk, async () => {
+    m.subject = "Test";
+    m.extractedText = "Send me my morning digest.";
+    m.cc = [];
+    if (risk === "CC") m.cc = ["other@example.com"];
+    if (risk === "Reply-To") m.replyTo = ["other@example.com"];
+    if (risk === "ordinary teammate") q.c.operator = "other@example.com";
+    if (risk === "untrusted sender") m.authenticationResults.dkim = "fail";
+    let reads = 0;
+    ports.recent = async () => {
+      reads++;
+      return ["secret"];
+    };
+    await q.receive(signed(), verifier);
+    await q.step(ports);
+    expect(q.list()[0].state).toBe("human");
+    expect(reads).toBe(0);
+    expect(executed).toHaveLength(0);
+  });
+}
+test("empty digest skips delivery", () => {
+  q.digest("2026-12-15");
+  expect(q.list()).toEqual([]);
+});
+
+test("issue-only requests cannot drop CC recipients", async () => {
+  m.subject = "Linear";
+  await external();
+  expect(q.list()[0].payload).toContain(m.cc[0]);
+});
+
+test("the schedule prompt works for the authenticated operator without calling the model", async () => {
+  m.cc = [];
+  m.extractedText =
+    "Use list_recent_threads to review the last 24 hours. Email the operator a\nshort digest with send_email: what you completed, what is in progress, and\nwhat is waiting on someone else. Skip the digest if nothing happened.";
+  ports.recent = async () => ["Recent thread • Project status"];
+  await q.receive(signed(), verifier);
+  await q.step(ports);
+  await q.step(ports);
+  expect(executed).toMatchObject([
+    { kind: "send", to: [c.operator], text: "Recent thread • Project status" },
+  ]);
+});
