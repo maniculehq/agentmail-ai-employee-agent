@@ -486,3 +486,70 @@ test("plain text reaches the draft when extracted text is absent", async () => {
   await prepare();
   expect(q.list()[0].payload).toContain("Review proof");
 });
+
+const providerAuth = {
+  spf: "pass",
+  dkim: "pass",
+  dmarc: "pass",
+  spfDomain: "mail.agentmail.to",
+  dmarcDomain: "agentmail.to",
+};
+for (const spfDomain of ["agentmail.to", "mail.agentmail.to"]) {
+  test(
+    "provider omits DKIM domain with passing SPF from " + spfDomain,
+    async () => {
+      q.c.team = ["jo@agentmail.to"];
+      ports.read = async () => ({
+        ...m,
+        from: "Jo <jo@agentmail.to>",
+        authenticationResults: { ...providerAuth, spfDomain },
+      });
+      await prepare();
+      approve();
+      await q.step(ports);
+      expect(executed.map((a) => a.kind)).toEqual(["linear"]);
+    },
+  );
+}
+for (const [name, override] of Object.entries({
+  "conflicting DKIM signer despite aligned SPF": {
+    dkimDomain: "outside.example",
+  },
+  "DKIM failure": { dkim: "fail" },
+  "DMARC failure": { dmarc: "fail" },
+  "wrong DMARC identity": { dmarcDomain: "outside.example" },
+  "missing DMARC identity": { dmarcDomain: undefined },
+  "missing SPF verdict": { spf: undefined },
+  "failed SPF": { spf: "fail" },
+  "missing SPF identity": { spfDomain: undefined },
+  "lookalike SPF identity": { spfDomain: "notagentmail.to" },
+  "SPF suffix attack": { spfDomain: "agentmail.to.outside.example" },
+  "conflicting SPF with named signer": {
+    spfDomain: "outside.example",
+    dkimDomain: "agentmail.to",
+  },
+  "ARC-sealed message": { arcSealer: "forwarder.example" },
+  "forged headers only": { dkim: undefined, dmarc: undefined, spf: undefined },
+})) {
+  test("reject " + name + " before drafting", async () => {
+    q.c.team = ["jo@agentmail.to"];
+    ports.read = async () => ({
+      ...m,
+      from: "jo@agentmail.to",
+      authenticationResults: { ...providerAuth, ...override },
+      headers: {
+        "Authentication-Results":
+          "dkim=pass header.d=agentmail.to; spf=pass; dmarc=pass",
+      },
+    });
+    let attempts = 0;
+    ports.draft = async () => {
+      attempts++;
+      return { title: "Proof", description: "Friday" };
+    };
+    expect((await q.receive(signed(), verifier)).status).toBe(204);
+    await q.step(ports);
+    expect(q.list()[0].state).toBe("human");
+    expect(attempts).toBe(0);
+  });
+}

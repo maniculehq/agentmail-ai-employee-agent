@@ -147,7 +147,8 @@ const transport: typeof fetch = Object.assign(
         authentication_results: {
           dkim: "pass",
           dmarc: "pass",
-          dkim_domain: "example.com",
+          spf: "pass",
+          spf_domain: "mail.example.com",
           dmarc_domain: "example.com",
         },
       });

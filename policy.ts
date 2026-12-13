@@ -40,7 +40,9 @@ export const source = z
       dmarc: z.literal("pass"),
       dmarcDomain: z.string(),
       dkim: z.literal("pass"),
-      dkimDomain: z.string(),
+      dkimDomain: z.hostname().optional(),
+      spf: z.literal("pass").optional(),
+      spfDomain: z.hostname().optional(),
       arcSealer: z.never().optional(),
     }),
     attachments: z
@@ -75,11 +77,18 @@ export function authorize(m: Source, c: Config) {
   }
   const domain = m.from.split("@")[1];
   const auth = m.authenticationResults;
+  // AgentMail omits the signer on multi-domain signatures. Only a verified
+  // envelope under the From domain can supply alignment in that case.
+  const alignedSpf =
+    auth.spf === "pass" &&
+    auth.spfDomain !== undefined &&
+    (auth.spfDomain === domain || auth.spfDomain.endsWith("." + domain));
   return (
     c.inbox === m.inboxId &&
     c.team.includes(m.from) &&
     auth.dmarcDomain === domain &&
-    auth.dkimDomain === domain &&
+    (auth.dkimDomain === undefined ? alignedSpf : auth.dkimDomain === domain) &&
+    (auth.spfDomain === undefined || alignedSpf) &&
     !m.labels.some((l) =>
       ["spam", "unauthenticated", "blocked"].includes(l.toLowerCase()),
     ) &&
