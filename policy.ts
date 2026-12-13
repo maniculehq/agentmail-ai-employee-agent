@@ -21,30 +21,41 @@ export const config = z
   .refine((c) => !c.team.includes(c.inbox));
 export type Config = z.infer<typeof config>;
 
-export const source = z.object({
-  inboxId: address,
-  threadId: z.string().min(1),
-  messageId: z.string().min(1),
-  from: mailbox,
-  to: z.array(mailbox),
-  cc: z.array(mailbox).default([]),
-  replyTo: z.array(mailbox).default([]),
-  subject: z.string(),
-  extractedText: z.string().trim().min(1).max(12000),
-  headers: z.record(z.string(), z.string()),
-  labels: z.array(z.string()),
-  authenticationResults: z.object({
-    dmarc: z.literal("pass"),
-    dmarcDomain: z.string(),
-    dkim: z.literal("pass"),
-    dkimDomain: z.string(),
-    arcSealer: z.never().optional(),
-  }),
-  attachments: z
-    .array(z.object({ attachmentId: z.string().min(1) }))
-    .max(2)
-    .default([]),
-});
+export const source = z
+  .object({
+    inboxId: address,
+    threadId: z.string().min(1),
+    messageId: z.string().min(1),
+    from: mailbox,
+    to: z.array(mailbox),
+    cc: z.array(mailbox).default([]),
+    replyTo: z.array(mailbox).default([]),
+    subject: z.string(),
+    html: z.string().optional(),
+    text: z.string().optional(),
+    extractedText: z.string().optional(),
+    headers: z.record(z.string(), z.string()),
+    labels: z.array(z.string()),
+    authenticationResults: z.object({
+      dmarc: z.literal("pass"),
+      dmarcDomain: z.string(),
+      dkim: z.literal("pass"),
+      dkimDomain: z.string(),
+      arcSealer: z.never().optional(),
+    }),
+    attachments: z
+      .array(z.object({ attachmentId: z.string().min(1) }))
+      .max(2)
+      .default([]),
+  })
+  .transform((m, ctx) => {
+    const text = (m.extractedText ?? m.text ?? "").trim();
+    if (!text || text.length > 12000) {
+      ctx.addIssue({ code: "custom", message: "Missing or oversized brief" });
+      return z.NEVER;
+    }
+    return { ...m, extractedText: text };
+  });
 export type Source = z.infer<typeof source>;
 
 export function authorize(m: Source, c: Config) {
@@ -93,21 +104,38 @@ export const issue = z.object({
   description: z.string().trim().min(1).max(4000),
 });
 export const mail = z.strictObject({
-  kind: z.enum(["send", "reply", "all"]),
+  kind: z.enum(["send", "reply", "all", "forward"]),
   to: z.array(address).min(1),
   cc: z.array(address),
   bcc: z.array(address),
   subject: z.string().regex(/^[^\r\n]{1,200}$/),
   text: z.string().min(1),
 });
+const comment = z.object({
+  kind: z.literal("comment"),
+  ticket: z.string().regex(/^[A-Z0-9_]+-\d+$/),
+  body: z.string().min(1).max(4000),
+});
+export const decision = z.object({
+  choice: z.discriminatedUnion("kind", [
+    issue.extend({ kind: z.literal("create") }),
+    comment,
+    z.object({ kind: z.literal("reply"), text: z.string().min(1) }),
+    mail.extend({ kind: z.enum(["send", "forward"]) }),
+    z.object({ kind: z.enum(["list", "projects", "human"]) }),
+  ]),
+});
 export const action = z.discriminatedUnion("kind", [
   issue.extend({ kind: z.literal("linear"), id: z.uuid(), teamId: z.uuid() }),
+  comment.extend({ id: z.uuid(), teamId: z.uuid() }),
   mail,
 ]);
 export type Action = z.infer<typeof action>;
 export type Ports = {
   read: (id: string) => Promise<unknown>;
-  draft: (m: Source) => Promise<unknown>;
+  draft: (m: Source, history: string[]) => Promise<unknown>;
+  recent?: () => Promise<string[]>;
+  lookup?: (mode: "list" | "projects") => Promise<string>;
   execute: (
     a: Action,
     operation: string,

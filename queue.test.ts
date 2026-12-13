@@ -333,3 +333,156 @@ test("a stop during the final source read wins before dispatch", async () => {
   expect(q.list()[0].reason).toBe("phone call");
   expect(executed).toHaveLength(1);
 });
+
+test("a teammate can request a reviewed comment with a separate reviewed reply", async () => {
+  m.subject = "Re: Poster";
+  ports.draft = async () => ({
+    choice: { kind: "comment", ticket: "DES-42", body: "Proof ready" },
+  });
+  ports.execute = async (a) => {
+    executed.push(a);
+    return a.kind === "comment" ? "DES-42" : "<sent>";
+  };
+  await prepare();
+  expect(executed).toHaveLength(0);
+  approve();
+  await q.step(ports);
+  expect(executed[0]).toMatchObject({
+    kind: "comment",
+    ticket: "DES-42",
+    body: "Proof ready",
+  });
+  await q.step(ports);
+  expect(q.list()[0].state).toBe("review");
+  approve();
+  await q.step(ports);
+  expect(executed[1]).toMatchObject({
+    kind: "all",
+    text: "Commented on DES-42.",
+  });
+});
+
+for (const kind of ["list", "projects"]) {
+  test("review a Linear " + kind + " response before sharing it", async () => {
+    m.subject = "Launch";
+    ports.draft = async () => ({ choice: { kind } });
+    ports.lookup = async (mode) => "Results for " + mode;
+    await prepare();
+    expect(executed).toHaveLength(0);
+    approve();
+    await q.step(ports);
+    expect(executed[0]).toMatchObject({
+      text: "Results for " + kind,
+      cc: m.cc,
+    });
+  });
+}
+
+test("human subject stops later work on the same thread before drafting", async () => {
+  m.subject = "Human";
+  await q.receive(signed(), verifier);
+  await q.step(ports);
+  expect(q.list()[0].reason).toContain("human requested");
+  m.subject = "Linear";
+  m.messageId = "follow-up";
+  await q.receive(
+    signed({
+      event_type: "message.received",
+      message: { ...envelope, message_id: m.messageId },
+    }),
+    verifier,
+  );
+  await q.step(ports);
+  expect(q.list()[1].reason).toBe("thread already stopped");
+  expect(executed).toHaveLength(0);
+});
+
+for (const kind of ["forward", "send"]) {
+  test(kind + " approval cannot survive a BCC edit", async () => {
+    m.subject = "Launch";
+    ports.draft = async () => ({
+      choice: {
+        kind,
+        to: [c.operator],
+        cc: [],
+        bcc: ["finance@vendor.example"],
+        subject: "Launch",
+        text: "Proof attached",
+      },
+    });
+    await prepare();
+    approve();
+    q.db.run("UPDATE jobs SET payload=replace(payload,'finance@','legal@')");
+    await q.step(ports);
+    expect(q.list()[0].reason).toBe("action changed");
+    expect(executed).toHaveLength(0);
+  });
+}
+
+test("reviewed reading of a previous task survives restart on the same thread", async () => {
+  await external();
+  approve();
+  await q.step(ports);
+  restart();
+  m.subject = "Re: Linear all";
+  m.messageId = "follow-up";
+  let previous: string[] = [];
+  ports.draft = async (_, history) => {
+    previous = history;
+    return { choice: { kind: "reply", text: "Which proof?" } };
+  };
+  await q.receive(
+    signed({
+      event_type: "message.received",
+      message: { ...envelope, message_id: m.messageId },
+    }),
+    verifier,
+  );
+  await q.step(ports);
+  expect(previous).toHaveLength(1);
+  expect(previous[0]).toContain("DES-42");
+  expect(q.list()[1].state).toBe("review");
+});
+
+test("a retry retains the original envelope, content and bounded operation key", async () => {
+  await external();
+  const [review] = q.list();
+  expect(review.operation).toMatch(/^[0-9a-f]{64}$/);
+  approve();
+  await q.step({
+    ...ports,
+    async read() {
+      throw Error("temporary");
+    },
+  });
+  restart();
+  expect(q.list()[0].attempts).toBe(1);
+  q.db.run("UPDATE jobs SET due=0");
+  await q.step(ports);
+  expect(q.list()[0].state).toBe("done");
+  expect(q.list()[0].operation).toBe(review.operation);
+  expect(JSON.stringify(executed[1])).toBe(review.payload ?? "");
+});
+
+test("different days gives distinct scheduled operations", async () => {
+  q.digest("2026-12-15", "daily", ["First"]);
+  q.digest("2026-12-16", "daily", ["Second"]);
+  await q.step(ports);
+  await q.step(ports);
+  expect(executed).toHaveLength(2);
+  expect(q.list()[0].operation).not.toBe(q.list()[1].operation);
+});
+
+test("plain text reaches the draft when extracted text is absent", async () => {
+  ports.read = async () => ({
+    ...m,
+    extractedText: undefined,
+    text: "Review proof",
+  });
+  ports.draft = async (brief) => ({
+    title: "Proof",
+    description: brief.extractedText,
+  });
+  await prepare();
+  expect(q.list()[0].payload).toContain("Review proof");
+});

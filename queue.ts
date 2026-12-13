@@ -8,6 +8,7 @@ import {
   authorize,
   resolve,
   issue,
+  decision,
   action,
   mail,
   type Config,
@@ -43,6 +44,7 @@ const row = z.object({
   receipt: id.nullable(),
   linearOperation: id.nullable(),
   ticket: id.nullable(),
+  linearKind: id.nullable(),
   reason: id.nullable(),
 });
 type Job = z.infer<typeof row>;
@@ -62,6 +64,14 @@ export class Queue {
  CREATE TABLE IF NOT EXISTS suppressed(address TEXT PRIMARY KEY);
  CREATE TABLE IF NOT EXISTS replies(job TEXT PRIMARY KEY,thread TEXT);
  CREATE TABLE IF NOT EXISTS identity(inbox TEXT PRIMARY KEY);`);
+    if (
+      !db
+        .query(
+          "SELECT 1 FROM pragma_table_info('jobs') WHERE name='linearKind'",
+        )
+        .get()
+    )
+      db.exec("ALTER TABLE jobs ADD COLUMN linearKind TEXT");
     db.run(
       "INSERT INTO identity SELECT ? WHERE NOT EXISTS(SELECT 1 FROM identity)",
       [c.inbox],
@@ -126,7 +136,7 @@ export class Queue {
       .immediate();
   }
 
-  digest(day: string, slot = "morning") {
+  digest(day: string, slot = "morning", recent: string[] = []) {
     const date = z.iso.date().parse(day);
     const job = key(
       "digest",
@@ -141,7 +151,7 @@ export class Queue {
  (updated>=unixepoch(?,'-1 day') OR state!='done') ORDER BY updated DESC LIMIT 50`,
       )
       .all(date + " 09:00:00");
-    if (!rows.length) return;
+    if (!rows.length && !recent.length) return;
     const payload = mail.parse({
       kind: "send",
       to: [this.c.operator],
@@ -150,7 +160,7 @@ export class Queue {
       subject: "Sam • " + date,
       text:
         "Up to 50 recent completions and outstanding requests\n" +
-        rows.map((r) => JSON.stringify(r)).join("\n"),
+        [...rows.map((r) => JSON.stringify(r)), ...recent].join("\n"),
     });
     this.db.run(
       "INSERT OR IGNORE INTO jobs(job,thread,state,payload,context) VALUES(?,?,'ready',?,?)",
@@ -173,11 +183,11 @@ export class Queue {
 
   // A receipt is an operator assertion of confirmed acceptance, never permission to resend.
   finish(j: Job, a: Action, receipt: string) {
-    if (a.kind === "linear") {
+    if (a.kind === "linear" || a.kind === "comment") {
       const number = ticket.parse(receipt);
       this.db.run(
-        "UPDATE jobs SET ticket=?,linearOperation=operation,state='queued',approval=NULL,operation=NULL,payload=NULL,attempts=0,due=0,updated=unixepoch() WHERE job=? AND operation=? AND state='uncertain'",
-        [number, j.job, j.operation],
+        "UPDATE jobs SET ticket=?,linearKind=?,linearOperation=operation,state='queued',approval=NULL,operation=NULL,payload=NULL,attempts=0,due=0,updated=unixepoch() WHERE job=? AND operation=? AND state='uncertain'",
+        [number, a.kind, j.job, j.operation],
       );
     } else {
       this.db.run(
@@ -202,6 +212,7 @@ export class Queue {
     try {
       let a: Action;
       let context = j.context;
+      let freeform = false;
       if (j.parent) {
         const result = source.safeParse(await ports.read(j.parent));
         if (
@@ -214,13 +225,14 @@ export class Queue {
           return true;
         }
         const m = result.data;
+        freeform = !["Linear", "Linear all"].includes(m.subject);
         context = key(m, this.c.linearTeam);
         if (j.context && j.context !== context) {
           this.stop(j.thread, "source changed");
           return true;
         }
-        if (!["Linear", "Linear all"].includes(m.subject)) {
-          this.stop(j.thread, "human requested or unknown subject");
+        if (/^(human|stop|take over)$/i.test(m.subject.trim())) {
+          this.stop(j.thread, "human requested");
           return true;
         }
         if (
@@ -231,7 +243,7 @@ export class Queue {
           this.stop(j.thread, "reply limit");
           return true;
         }
-        const all = m.subject === "Linear all";
+        const all = m.subject !== "Linear";
         const recipients = resolve(m, this.c.inbox, all);
         if (!recipients.to.length) {
           this.stop(j.thread, "no recipient");
@@ -243,15 +255,57 @@ export class Queue {
             kind: all ? "all" : "reply",
             ...recipients,
             subject: "Re: " + m.subject,
-            text: "Created Linear issue " + j.ticket + ".",
+            text:
+              (j.linearKind === "comment"
+                ? "Commented on "
+                : "Created Linear issue ") +
+              j.ticket +
+              ".",
           });
-        else
-          a = {
-            kind: "linear",
-            id: crypto.randomUUID(),
-            teamId: this.c.linearTeam,
-            ...issue.parse(await ports.draft(m)),
-          };
+        else {
+          const history = z
+            .array(
+              z.object({ ticket: z.string().nullable(), payload: z.string() }),
+            )
+            .parse(
+              this.db
+                .query(
+                  "SELECT ticket,payload FROM jobs WHERE thread=? AND state='done' ORDER BY rowid DESC LIMIT 3",
+                )
+                .all(j.thread),
+            )
+            .map((r) => JSON.stringify(r));
+          const proposal = await ports.draft(m, history);
+          const plan = ["Linear", "Linear all"].includes(m.subject)
+            ? { kind: "create", ...issue.parse(proposal) }
+            : decision.parse(proposal).choice;
+          if (plan.kind === "human") {
+            this.stop(j.thread, "human requested");
+            return true;
+          }
+          if ("description" in plan)
+            a = {
+              ...plan,
+              kind: "linear",
+              id: crypto.randomUUID(),
+              teamId: this.c.linearTeam,
+            };
+          else if (plan.kind === "comment")
+            a = { ...plan, id: crypto.randomUUID(), teamId: this.c.linearTeam };
+          else if ("to" in plan) a = mail.parse(plan);
+          else {
+            const text =
+              plan.kind === "reply"
+                ? plan.text
+                : await ports.lookup?.(plan.kind);
+            a = mail.parse({
+              kind: "all",
+              ...recipients,
+              subject: "Re: " + m.subject,
+              text,
+            });
+          }
+        }
       } else {
         if (j.context !== key(this.c.operator)) {
           this.stop(j.thread, "operator changed");
@@ -263,9 +317,14 @@ export class Queue {
       const operation = key(j.job, context, a);
       const payload = JSON.stringify(a);
       const recipients =
-        a.kind === "linear" ? [] : [...a.to, ...a.cc, ...a.bcc];
+        a.kind === "linear" || a.kind === "comment"
+          ? []
+          : [...a.to, ...a.cc, ...a.bcc];
       const needsReview =
-        a.kind === "linear" || recipients.some((r) => !this.c.team.includes(r));
+        freeform ||
+        a.kind === "linear" ||
+        a.kind === "comment" ||
+        recipients.some((r) => !this.c.team.includes(r));
       const claimed = this.db
         .transaction(() => {
           if (
@@ -302,7 +361,7 @@ export class Queue {
             );
             return false;
           }
-          if (j.parent && a.kind !== "linear") {
+          if (j.parent && a.kind !== "linear" && a.kind !== "comment") {
             if (
               this.db
                 .query("SELECT 1 FROM replies WHERE thread=? LIMIT 1 OFFSET ?")
